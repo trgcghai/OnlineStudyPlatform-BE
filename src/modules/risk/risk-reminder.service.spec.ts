@@ -87,7 +87,7 @@ describe('RiskReminderService', () => {
       targetUserId: highRiskScore.learnerId,
       title: 'Nhắc nhở học tập thông minh',
       message:
-        'Tiến độ hiện tại của bạn là 36%. Bạn đang chậm hơn kế hoạch khoảng 24%. Yếu tố cần chú ý: Tiến độ chậm hơn dự kiến. Hãy quay lại học để bắt kịp lộ trình.',
+        'Tiến độ của bạn hiện đang chậm hơn kế hoạch dự kiến 24 điểm phần trăm. Bạn có thể chia nhỏ các bài học còn lại thành những mục tiêu ngắn hạn để từng bước bắt kịp lộ trình.',
       actionUrl: `/learner/courses/${highRiskScore.courseId}/learn`,
       metadata: {
         courseId: highRiskScore.courseId,
@@ -103,6 +103,52 @@ describe('RiskReminderService', () => {
       triggerKey: `smart-reminder:auto-risk:${highRiskScore.courseId}:${highRiskScore.learnerId}`,
       triggerDate: '2026-10-12',
     });
+  });
+
+  it.each([
+    ['lastActivityDays', '6 ngày'],
+    ['activityCount7d', '1 hoạt động'],
+    ['expectedProgressGap', '24 điểm phần trăm'],
+    ['courseProgressPercent', '36% chặng đường'],
+    ['quizScoreAvgPercent', '58%'],
+    ['quizPassRate', '50% số lượt'],
+    ['watchRatioAvg', '35% nội dung'],
+    ['abandonedAttemptCount', '1 lượt làm bài chưa nộp'],
+    ['lateQuizCount', '2 lượt nộp bài sau thời hạn'],
+    ['completionVelocity', '1 bài học mỗi 10 ngày'],
+    ['totalWatchedSeconds', '20 phút'],
+    ['pauseCount', 'chủ động tạm dừng'],
+  ] as const)('personalizes a reminder for %s', (key, expected) => {
+    const features = { ...highRiskScore.features, lateQuizCount: 2 };
+    service.enqueueManualReminder({
+      ...highRiskScore,
+      features,
+      factors: [{ key, value: features[key], contribution: 8, label: key }],
+    });
+    expect(
+      notificationsQueueService.enqueueCreateNotification,
+    ).toHaveBeenCalledWith(
+      expect.objectContaining({ message: expect.stringContaining(expected) }),
+    );
+  });
+
+  it('falls back to course progress when the factors cannot support a reminder', () => {
+    service.enqueueManualReminder({
+      ...highRiskScore,
+      factors: [
+        { key: 'quizPassRate', label: '', value: 0, contribution: 9 },
+        { key: 'completionVelocity', label: '', value: 0, contribution: 8 },
+        { key: 'legacy', label: '', value: 4, contribution: 7 },
+        { key: 'pauseCount', label: '', value: 3, contribution: -1 },
+      ],
+    });
+    expect(
+      notificationsQueueService.enqueueCreateNotification,
+    ).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message: expect.stringContaining('36% chặng đường'),
+      }),
+    );
   });
 
   it('uses a unique trigger key for every manual reminder', () => {
