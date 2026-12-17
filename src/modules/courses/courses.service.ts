@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Inject,
   Injectable,
@@ -15,7 +16,7 @@ import {
 } from '@aws-sdk/client-s3';
 import { InjectRepository } from '@nestjs/typeorm';
 import { randomUUID } from 'crypto';
-import { DataSource, In, Not, Repository } from 'typeorm';
+import { DataSource, EntityManager, In, Not, Repository } from 'typeorm';
 import { MINIO_S3_CLIENT } from '../../common/constants/file.constant';
 import { FREE_COURSE_PRICE } from '../../common/constants/course.constant';
 import { AuthenticatedUser } from '../auth/dto/auth.dto';
@@ -346,29 +347,35 @@ export class CoursesService {
   }
 
   async remove(id: string, instructorId: string): Promise<void> {
-    const course = await this.getOwnedCourseEntity(id, instructorId);
-    this.assertCourseCanBeDeleted(id);
+    await this.dataSource.transaction('READ COMMITTED', async (manager) => {
+      // The course row lock also serializes inserts referencing it via the enrollment FK.
+      const course = await this.getOwnedCourseEntity(id, instructorId, manager);
+      if (await manager.existsBy(Enrollment, { courseId: id })) {
+        throw new ConflictException('Cannot delete a course with enrollments');
+      }
 
-    const lessons = await this.lessonsRepository.find({
-      where: { courseId: id },
-    });
-    const summaries =
-      lessons.length > 0
-        ? await this.summariesRepository.find({
-            where: { lessonId: In(lessons.map((lesson) => lesson.id)) },
+      const lessons = await manager.findBy(Lesson, { courseId: id });
+      const summaries = lessons.length
+        ? await manager.findBy(LessonSummary, {
+            lessonId: In(lessons.map((lesson) => lesson.id)),
           })
         : [];
-    const objectKeys = this.collectCourseObjectKeys(course, lessons, summaries);
+      const objectKeys = this.collectCourseObjectKeys(
+        course,
+        lessons,
+        summaries,
+      );
 
-    if (objectKeys.length > 0) {
-      await this.courseAssetCleanupQueue.enqueue({
-        courseId: id,
-        objectKeys,
-      });
-    }
+      if (objectKeys.length > 0) {
+        await this.courseAssetCleanupQueue.enqueue({
+          courseId: id,
+          objectKeys,
+        });
+      }
+      await manager.delete(Course, id);
+    });
 
     await this.deleteCourseKnowledgeQuietly(id);
-    await this.coursesRepository.delete(id);
   }
 
   async requestPublish(
@@ -622,8 +629,14 @@ export class CoursesService {
   private async getOwnedCourseEntity(
     id: string,
     instructorId: string,
+    manager?: EntityManager,
   ): Promise<Course> {
-    const course = await this.coursesRepository.findOne({ where: { id } });
+    const course = manager
+      ? await manager.findOne(Course, {
+          where: { id },
+          lock: { mode: 'pessimistic_write' },
+        })
+      : await this.coursesRepository.findOne({ where: { id } });
 
     if (!course) {
       throw new NotFoundException('Course not found');
@@ -634,10 +647,6 @@ export class CoursesService {
     }
 
     return course;
-  }
-
-  private assertCourseCanBeDeleted(courseId: string): void {
-    void courseId;
   }
 
   private buildThumbnailObjectKey(
