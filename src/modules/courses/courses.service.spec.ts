@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   InternalServerErrorException,
   NotFoundException,
@@ -12,6 +13,7 @@ import { LessonSummary } from '../ai-summary/entities/lesson-summary.entity';
 import { NotificationQueue } from '../notifications/entities/notification.entity';
 import { NotificationsQueueService } from '../notifications/notifications-queue.service';
 import { Lesson } from '../lessons/entities/lesson.entity';
+import { Enrollment } from '../enrollments/entities/enrollment.entity';
 import { CoursesService } from './courses.service';
 import { CreateCourseDto } from './dto/course.dto';
 import {
@@ -54,7 +56,7 @@ describe('CoursesService', () => {
     enqueueCourse: jest.Mock;
     deleteCourseSources: jest.Mock;
   };
-  let dataSource: { createQueryRunner: jest.Mock };
+  let dataSource: { createQueryRunner: jest.Mock; transaction: jest.Mock };
   let queryRunner: {
     connect: jest.Mock;
     startTransaction: jest.Mock;
@@ -208,6 +210,7 @@ describe('CoursesService', () => {
     };
     dataSource = {
       createQueryRunner: jest.fn().mockReturnValue(queryRunner),
+      transaction: jest.fn(),
     };
     service = new CoursesService(
       repo as unknown as Repository<Course>,
@@ -1231,12 +1234,44 @@ describe('CoursesService', () => {
   });
 
   describe('remove', () => {
+    beforeEach(() => {
+      dataSource.transaction.mockImplementation((_isolation, run) =>
+        run({
+          findOne: repo.findOne,
+          existsBy: enrollmentRepo.exists,
+          findBy: (entity: typeof Lesson | typeof LessonSummary) =>
+            entity === Lesson ? lessonsRepo.find() : summariesRepo.find(),
+          delete: repo.delete,
+        }),
+      );
+    });
+
+    it('returns 409 before cleanup when the course has any enrollment', async () => {
+      repo.findOne.mockResolvedValue(makeCourse());
+      enrollmentRepo.exists.mockResolvedValue(true);
+
+      await expect(
+        service.remove(courseId, instructorId),
+      ).rejects.toBeInstanceOf(ConflictException);
+
+      expect(repo.findOne).toHaveBeenCalledWith(Course, {
+        where: { id: courseId },
+        lock: { mode: 'pessimistic_write' },
+      });
+      expect(enrollmentRepo.exists).toHaveBeenCalledWith(Enrollment, {
+        courseId,
+      });
+      expect(courseAssetCleanupQueue.enqueue).not.toHaveBeenCalled();
+      expect(aiKnowledgeService.deleteCourseSources).not.toHaveBeenCalled();
+      expect(repo.delete).not.toHaveBeenCalled();
+    });
+
     it('deletes an owned course after delete rule passes', async () => {
       repo.findOne.mockResolvedValue(makeCourse());
 
       await service.remove(courseId, instructorId);
 
-      expect(repo.delete).toHaveBeenCalledWith(courseId);
+      expect(repo.delete).toHaveBeenCalledWith(Course, courseId);
       expect(courseAssetCleanupQueue.enqueue).not.toHaveBeenCalled();
     });
 
